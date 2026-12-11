@@ -70,7 +70,7 @@ object SimDialer {
 
     private val SLOT_EXTRAS = listOf(
         "com.android.phone.extra.slot", "slot", "simSlot", "sim_slot", "slotId", "slot_id",
-        "simId", "simnum", "phone", "subscription", "Subscription", "extra_asus_dial_use_dualsim",
+        "simId", "simnum", "extra_asus_dial_use_dualsim",
     )
 }
 

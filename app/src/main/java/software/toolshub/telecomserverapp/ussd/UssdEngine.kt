@@ -73,6 +73,13 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         var last: UssdScreen? = null
         var retries = 0
 
+        /**
+         * The "expect" of the last step sent: the screen that follows it must match.
+         * A rule's reply keeps it, so an optional screen (e.g. "Enter Reference")
+         * can come in between.
+         */
+        var expected: Regex? = null
+
         /** After the PIN: waiting (the money may have gone). Before: failed (it can't have). */
         fun unsure(why: String, screen: UssdScreen? = last): UssdResult =
             if (finalSent) UssdResult(UssdResult.WAITING, screen?.text, "$why — after the PIN: check the wallet SMS")
@@ -99,7 +106,14 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                 if (rule != null) {
                     var handled = true
                     when (rule.action) {
-                        "abort" -> stop(failed(screen.text, firstLine(screen.text)))
+                        "abort" -> stop(
+                            // After the PIN a screen that also says "successful" is not a clear failure.
+                            if (finalSent && SUCCESS_WORDS.containsMatchIn(screen.text) && !FAIL_WORDS.containsMatchIn(screen.text)) {
+                                unsure("A stop rule matched a success screen: ${firstLine(screen.text)}", screen)
+                            } else {
+                                failed(screen.text, firstLine(screen.text))
+                            },
+                        )
                         "wait" -> stop(unsure(firstLine(screen.text), screen))
                         "ask_user" -> stop(unsure("Needs staff input: ${firstLine(screen.text)}", screen))
                         "reply" -> {
@@ -129,19 +143,22 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                 // 2. A phone/network error dialog (no input box).
                 if (!screen.hasInput && USSD_ERROR.containsMatchIn(screen.text)) stop(unsure(firstLine(screen.text), screen))
 
-                // 3. All steps sent: this screen is the result.
+                // 3. Is this the screen the last step expected?
+                expected?.let { want ->
+                    if (!want.containsMatchIn(screen.text)) stop(unsure("Unexpected USSD screen: ${firstLine(screen.text)}", screen))
+                }
+
+                // 4. All steps sent: this screen is the result.
                 if (i >= steps.size) stop(result(screen))
 
-                // 4. The next step.
+                // 5. The next step, typed into this screen.
                 val step = steps[i]
-                if (step.expect != null && !step.expect.containsMatchIn(screen.text)) {
-                    stop(unsure("Unexpected USSD screen: ${firstLine(screen.text)}", screen))
-                }
                 if (step.action != "reply") stop(unsure("Step ${i + 1} (${step.action}) can't run inside a USSD session", screen))
                 if (!screen.hasInput) stop(unsure("The USSD menu ended early: ${firstLine(screen.text)}", screen))
 
                 send(renderValue(step.value.orEmpty(), job.pin), screen, secret = step.value.orEmpty().contains("PIN", true))
                 if (i >= finalIndex) finalSent = true
+                expected = step.expect
                 i++
             }
         }
@@ -151,6 +168,7 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             service.drain()
             log("Dialing ${steps[0].value} on SIM ${job.slot}")
             SimDialer.dial(context, steps[0].value.orEmpty(), job.slot)
+            expected = steps[0].expect
             if (finalIndex == 0) finalSent = true   // a one-shot code ("*247*…#") acts on dial
         }
 
