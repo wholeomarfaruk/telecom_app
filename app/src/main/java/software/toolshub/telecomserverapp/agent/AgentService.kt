@@ -21,7 +21,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import software.toolshub.telecomserverapp.TelecomApp
 import software.toolshub.telecomserverapp.net.ApiResult
+import software.toolshub.telecomserverapp.sms.SmsOutbox
+import software.toolshub.telecomserverapp.sms.SmsSender
+import software.toolshub.telecomserverapp.ussd.UssdJob
 import software.toolshub.telecomserverapp.util.bool
+import software.toolshub.telecomserverapp.util.int
 import software.toolshub.telecomserverapp.util.obj
 import software.toolshub.telecomserverapp.util.parseObject
 import software.toolshub.telecomserverapp.util.str
@@ -33,8 +37,8 @@ import software.toolshub.telecomserverapp.util.str
  *  subscribe private-phone.{id} → answer every message with app-received.
  *
  * Reconnects with backoff (1 s … 30 s), a new auth each time (the socket id changes).
- * Heartbeat every minute. This version does not run USSD jobs yet: a job is answered
- * "failed" at once, so no request waits for it.
+ * Heartbeat every minute. USSD jobs go to the [JobLine] (one at a time); sms.send
+ * goes out through [SmsSender]; received SMS wait in [SmsOutbox] until sent.
  */
 class AgentService : LifecycleService() {
 
@@ -49,6 +53,11 @@ class AgentService : LifecycleService() {
     /** Bumped on every connect: callbacks from an older socket are ignored. */
     private var generation = 0
 
+    private lateinit var jobs: JobLine
+
+    /** app-sms-status has no HTTP route: kept until the socket is back. */
+    private val smsStatuses = mutableListOf<JsonObject>()
+
     override fun onCreate() {
         super.onCreate()
         startInForeground()
@@ -58,9 +67,18 @@ class AgentService : LifecycleService() {
                 status.label + if (paused) " · jobs paused" else ""
             }.collect { Notifications.update(this@AgentService, it) }
         }
+        jobs = JobLine(
+            context = this,
+            scope = lifecycleScope,
+            api = app.api,
+            sendStatus = { status -> sendEvent("app-job-status", status) { app.api.jobStatus(status) } },
+            alert = { Notifications.alert(this, it) },
+        ).also { it.start() }
+
         lifecycleScope.launch {
             while (isActive) {
                 heartbeat()
+                SmsOutbox.flush(this@AgentService)
                 delay(60_000)
             }
         }
@@ -76,6 +94,9 @@ class AgentService : LifecycleService() {
             ACTION_RECONNECT -> {
                 backoffSeconds = 1
                 connect()
+            }
+            ACTION_TEST -> intent?.getStringExtra(EXTRA_CODE)?.let { code ->
+                jobs.test(code, intent?.getIntExtra(EXTRA_SLOT, 1) ?: 1)
             }
         }
         return START_STICKY
@@ -196,6 +217,12 @@ class AgentService : LifecycleService() {
                 backoffSeconds = 1
                 AgentState.setSocket(SocketStatus.CONNECTED)
                 AgentState.log("Online on $channel")
+                // Whatever waited for the line: job results, SMS statuses, received SMS.
+                jobs.onOnline()
+                smsStatuses.toList().forEach { status ->
+                    if (socket?.send("app-sms-status", this@AgentService.channel, status) == true) smsStatuses.remove(status)
+                }
+                SmsOutbox.flush(this@AgentService)
             }
         }
 
@@ -247,31 +274,43 @@ class AgentService : LifecycleService() {
                 AgentState.log(if (paused) "Jobs paused by ${data.str("by") ?: "admin"}" else "Jobs resumed by ${data.str("by") ?: "admin"}")
             }
 
-            // Not in this version yet: answer at once so nothing waits on this phone.
+            // Into the line; a re-sent msg_id is acked above but never run twice.
             "job.assign" -> {
-                val result = buildJsonObject {
-                    put("msg_id", msgId)
-                    put("status", "failed")
-                    put("reason", "This app version can't run USSD jobs yet")
+                val job = UssdJob.from(msgId, data)
+                if (job == null) {
+                    val result = buildJsonObject {
+                        put("msg_id", msgId)
+                        put("status", "failed")
+                        put("reason", "The job had no SIM slot or USSD steps")
+                    }
+                    sendEvent("app-job-result", result) { app.api.jobResult(result) }
+                } else if (!jobs.enqueue(job)) {
+                    AgentState.log("Job sent again by the server: already taken, not run twice")
                 }
-                sendEvent("app-job-result", result) { app.api.jobResult(result) }
             }
 
             "job.status" -> data.str("job_msg_id")?.let { job ->
-                val state = buildJsonObject {
-                    put("msg_id", job)
-                    put("state", "unknown")
-                }
+                val state = jobs.statusOf(job)
                 sendEvent("app-job-status", state) { app.api.jobStatus(state) }
             }
 
-            "sms.send" -> sendEvent("app-sms-status", buildJsonObject {
-                put("msg_id", msgId)
-                put("status", "failed")
-                put("error", "This app version can't send SMS yet")
-            })
+            "sms.send" -> if (jobs.firstTime(msgId)) sendSms(msgId, data)
 
             else -> AgentState.log("Unknown message type: $type")
+        }
+    }
+
+    private fun sendSms(msgId: String, data: JsonObject) {
+        lifecycleScope.launch {
+            val slot = data.int("slot") ?: 1
+            val error = SmsSender.send(this@AgentService, slot, data.str("to").orEmpty(), data.str("text").orEmpty())
+            AgentState.log(if (error == null) "SMS sent from SIM $slot" else "SMS not sent: $error")
+            val status = buildJsonObject {
+                put("msg_id", msgId)
+                put("status", if (error == null) "sent" else "failed")
+                error?.let { put("error", it.take(250)) }
+            }
+            if (socket?.send("app-sms-status", channel, status) != true) smsStatuses.add(status)
         }
     }
 
@@ -316,19 +355,28 @@ class AgentService : LifecycleService() {
     companion object {
         const val ACTION_STOP = "stop"
         const val ACTION_RECONNECT = "reconnect"
+        const val ACTION_TEST = "test"
+        private const val EXTRA_CODE = "code"
+        private const val EXTRA_SLOT = "slot"
         private const val SUBSCRIBE_TIMEOUT_MS = 20_000L
 
         fun start(context: Context) = launch(context, null)
 
         fun reconnect(context: Context) = launch(context, ACTION_RECONNECT)
 
+        /** Dial [code] on SIM [slot] in the job line and show the answer (AgentState.testResult). */
+        fun test(context: Context, code: String, slot: Int) = launch(context, ACTION_TEST) {
+            putExtra(EXTRA_CODE, code)
+            putExtra(EXTRA_SLOT, slot)
+        }
+
         /**
          * Android 12+ refuses to start a foreground service while the app is in the
          * background (e.g. the approval arrived while the screen was off). The screen
          * starts it again when the app comes back (MainViewModel.onResume).
          */
-        private fun launch(context: Context, action: String?): Boolean = try {
-            ContextCompat.startForegroundService(context, Intent(context, AgentService::class.java).setAction(action))
+        private fun launch(context: Context, action: String?, extras: Intent.() -> Unit = {}): Boolean = try {
+            ContextCompat.startForegroundService(context, Intent(context, AgentService::class.java).setAction(action).apply(extras))
             true
         } catch (e: IllegalStateException) {
             AgentState.log("Can't start in the background; open the app")

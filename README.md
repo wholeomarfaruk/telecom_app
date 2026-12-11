@@ -5,18 +5,42 @@ Package: `software.toolshub.telecomserverapp` · Kotlin + Jetpack Compose · And
 
 API it talks to: the server's `docs/android-phone-api.md`.
 
-## Phase 1 (this version)
+## What it does
 
 - Sign in with a **QR** (Admin → Phones → Pair phone (QR)) or with email + password.
 - Register the phone: name + SIM numbers (slots read from Android).
 - Wait for the admin to approve, then stay connected in the background
-  (foreground service, WebSocket to Reverb, heartbeat every minute, reconnect with backoff).
-- Every socket message is acknowledged (`app-received`).
-- **Pause jobs** switch (POST /phone/pause); an admin pause shows up live (`phone.pause`).
-- Not yet: USSD. A `job.assign` is answered *failed* at once ("This app version can't run USSD jobs yet"),
-  so no request is left waiting. A `job.status` is answered *unknown*.
+  (foreground service, WebSocket to Reverb, heartbeat every minute, reconnect with backoff,
+  starts again after a reboot).
+- **USSD jobs** (`job.assign`): a job line runs them one at a time. The app dials the code from the
+  job's SIM, reads each USSD screen with its Accessibility service, checks the issue rules, then
+  the step's `expect`, and types the step's value. `{{PIN}}` is filled from the job. The PIN is
+  never written to disk or the log.
+  - Before the final (PIN) step every problem is **failed** (nothing was sent, staff can send again).
+    After it, an unclear end is **waiting** (the server waits for the wallet SMS / staff check).
+  - Results are kept on disk until the server confirms them (`POST /phone/job-result`).
+  - `job.status` is answered queued / running / done / unknown. A re-sent msg_id never runs twice.
+- **SMS**: every received SMS goes to the server (`POST /phone/sms`, buffered while offline,
+  can be turned off on the phone). `sms.send` sends from the asked SIM and reports `app-sms-status`.
+- **Pause jobs** switch; an admin pause shows up live (`phone.pause`).
+- **Setup list** on the home screen: USSD access, phone, SMS, notifications, battery, screen lock,
+  each with its button. A warning notification comes when a job arrives and USSD access is off.
+- **Test USSD**: dial an info code (balance, menu) on a SIM and see what the app read.
 
-Next phases: USSD engine (Accessibility service) + job line, SMS, hardening.
+## Phone setup (once)
+
+1. Install the APK, sign in, register, admin approves.
+2. On the home screen press **Allow** on each red / yellow line.
+3. **USSD access**: Settings → Accessibility → Installed apps → Telecom Server → On.
+   On Android 13+ an APK not from Play Store is blocked at first ("Restricted setting"):
+   App info → ⋮ (top right) → **Allow restricted settings**, then turn it on.
+4. Screen lock: None or Swipe (USSD dialogs may stay behind a PIN lock screen).
+5. Brand phones (Realme / Xiaomi / Vivo): also allow **Auto start** and set battery to
+   **No restrictions** for the app, or the system may stop it.
+6. **Test USSD** with a balance code to see the phone's menus are read.
+
+Not yet: `job.input` / `ask_user` (asking staff in the middle of a USSD), PIN encryption with a
+phone key.
 
 ## Build and run
 
@@ -66,6 +90,16 @@ agent/PusherSocket.kt    small Pusher-protocol client on OkHttp WebSocket
 agent/AgentService.kt    foreground service: status → socket → auth → subscribe → messages
 agent/AgentState.kt      live status / paused / activity log for the screen
 agent/Notifications.kt   the ongoing notification
+agent/JobLine.kt         job line, results outbox, msg_id memory
+agent/BootReceiver.kt    start again after a reboot / update
+ussd/UssdEngine.kt       runs one script: steps, rules, money-safe verdicts
+ussd/UssdAccessibilityService.kt  reads / answers USSD dialogs (only during a job)
+ussd/SimDialer.kt        dial from the chosen SIM
+ussd/UssdModels.kt       job, steps, rules, result
+sms/SmsReceiver.kt       received SMS → outbox → server
+sms/SmsOutbox.kt         buffered SMS (file), POST /phone/sms
+sms/SmsSender.kt         sms.send from a SIM
+setup/Readiness.kt       the setup list (what the phone must allow)
 sim/SimReader.kt         SIM slots + numbers
 ui/MainViewModel.kt      sign in → register → wait → home
 ui/Screens.kt            Compose screens

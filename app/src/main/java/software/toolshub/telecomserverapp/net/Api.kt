@@ -2,6 +2,7 @@ package software.toolshub.telecomserverapp.net
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
@@ -97,6 +98,10 @@ class Api(private val store: Store) {
     /** "app-received" over HTTP, when the socket can't send it. */
     suspend fun received(msgId: String): ApiResult =
         call("POST", "/phone/received", buildJsonObject { put("msg_id", msgId) })
+
+    /** Received SMS, up to 100: {"messages": [ … ]}. */
+    suspend fun sms(messages: List<JsonObject>): ApiResult =
+        call("POST", "/phone/sms", buildJsonObject { put("messages", JsonArray(messages)) })
 
     /** "app-job-result" over HTTP. */
     suspend fun jobResult(result: JsonObject): ApiResult = call("POST", "/phone/job-result", result)

@@ -19,6 +19,13 @@ object AgentState {
     val paused = MutableStateFlow(false)
     val log = MutableStateFlow<List<String>>(emptyList())
 
+    /** The USSD job running now ("bkash · send_money · TX…"), and how many wait behind it. */
+    val job = MutableStateFlow<String?>(null)
+    val queued = MutableStateFlow(0)
+
+    /** The answer of the last "Test USSD" from the app's screen. */
+    val testResult = MutableStateFlow<String?>(null)
+
     /** Set when the server signed this phone out (token deleted, device revoked …). */
     val signedOut = MutableStateFlow<String?>(null)
 

@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Telecom Server</string>
+    <string name="ussd_access_summary">Runs the shop\'s USSD jobs (bKash, Nagad, recharge)</string>
+    <string name="ussd_access_description">Telecom Server reads the USSD menus that its own jobs open and types the answers the server sent (number, amount, PIN). It only acts while one of its jobs is running and does not read other apps.</string>
 </resources>

@@ -16,6 +16,8 @@ import software.toolshub.telecomserverapp.agent.AgentService
 import software.toolshub.telecomserverapp.agent.AgentState
 import software.toolshub.telecomserverapp.data.DeviceInfo
 import software.toolshub.telecomserverapp.net.ApiResult
+import software.toolshub.telecomserverapp.setup.Check
+import software.toolshub.telecomserverapp.setup.Readiness
 import software.toolshub.telecomserverapp.sim.SimReader
 import software.toolshub.telecomserverapp.sim.SimSlot
 import software.toolshub.telecomserverapp.util.bool
@@ -54,6 +56,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var sims by mutableStateOf<List<SimSlot>>(emptyList())
         private set
 
+    /** What the phone still has to allow (USSD access, permissions …); re-read on every resume. */
+    var checks by mutableStateOf<List<Check>>(emptyList())
+        private set
+    var forwardSms by mutableStateOf(true)
+        private set
+
     val userName: String? get() = store.userName
     val server: String? get() = store.server
 
@@ -61,6 +69,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var waitJob: Job? = null
 
     init {
+        forwardSms = store.forwardSms
+        refreshChecks()
         if (store.signedIn) refresh() else screen = Screen.SignIn
 
         viewModelScope.launch {
@@ -203,6 +213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadSims()
             }
             info.approved -> {
+                refreshChecks()
                 AgentState.paused.value = info.paused
                 screen = Screen.Home
                 AgentService.start(getApplication())
@@ -224,7 +235,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** The app is on screen again: make sure the agent service runs (Android may have refused it in the background). */
     fun onResume() {
+        refreshChecks()
         if (screen == Screen.Home && store.signedIn) AgentService.start(getApplication())
+    }
+
+    fun refreshChecks() {
+        checks = Readiness.checks(getApplication())
+    }
+
+    fun changeForwardSms(on: Boolean) {
+        store.forwardSms = on
+        forwardSms = on
+    }
+
+    /** Dial [code] on SIM [slot] through the job line and show the first answer. */
+    fun testUssd(code: String, slot: Int) {
+        val clean = code.trim()
+        if (!Regex("^[*#][0-9*#]{1,30}#$").matches(clean)) {
+            message = "Type a USSD code like *247# or *566#"
+            return
+        }
+        message = null
+        AgentService.test(getApplication(), clean, slot)
     }
 
     fun loadSims() {

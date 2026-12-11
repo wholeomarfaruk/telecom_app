@@ -1,5 +1,8 @@
 package software.toolshub.telecomserverapp.ui
 
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,8 +23,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -59,6 +64,8 @@ import software.toolshub.telecomserverapp.BuildConfig
 import software.toolshub.telecomserverapp.agent.AgentState
 import software.toolshub.telecomserverapp.agent.SocketStatus
 import software.toolshub.telecomserverapp.data.DeviceInfo
+import software.toolshub.telecomserverapp.setup.Key
+import software.toolshub.telecomserverapp.setup.Readiness
 import software.toolshub.telecomserverapp.sim.SimReader
 import software.toolshub.telecomserverapp.ui.theme.Bad
 import software.toolshub.telecomserverapp.ui.theme.Ok
@@ -260,11 +267,15 @@ private fun HomeScreen(vm: MainViewModel) {
     val note by AgentState.socketNote.collectAsState()
     val paused by AgentState.paused.collectAsState()
     val log by AgentState.log.collectAsState()
+    val job by AgentState.job.collectAsState()
+    val queued by AgentState.queued.collectAsState()
     val phone = vm.phone
 
     Page {
         Text(phone?.nickname ?: "This phone", style = MaterialTheme.typography.headlineSmall)
         vm.userName?.let { Text("Signed in as $it · ${vm.server ?: ""}", color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp) }
+
+        SetupCard(vm)
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -278,16 +289,23 @@ private fun HomeScreen(vm: MainViewModel) {
                 )
                 note?.let { Text(it, color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp) }
                 HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Pause jobs", fontWeight = FontWeight.Medium)
-                        Text(
-                            if (paused) "The server sends this phone no new jobs" else "This phone takes jobs",
-                            color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp,
-                        )
-                    }
-                    Switch(checked = paused, onCheckedChange = vm::setPaused)
-                }
+                Text(
+                    job?.let { "Running: $it" } ?: "No job running",
+                    fontWeight = if (job != null) FontWeight.Medium else FontWeight.Normal,
+                    color = if (job != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                )
+                if (queued > 0) Text("$queued waiting in the line", fontSize = 13.sp)
+                HorizontalDivider()
+                SwitchRow(
+                    "Pause jobs",
+                    if (paused) "The server sends this phone no new jobs" else "This phone takes jobs",
+                    paused, vm::setPaused,
+                )
+                SwitchRow(
+                    "Forward SMS",
+                    if (vm.forwardSms) "Every SMS this phone gets goes to the server" else "SMS stay on this phone only",
+                    vm.forwardSms, vm::changeForwardSms,
+                )
             }
         }
 
@@ -295,6 +313,8 @@ private fun HomeScreen(vm: MainViewModel) {
             Text("SIMs", style = MaterialTheme.typography.titleMedium)
             phone?.sims?.forEach { SimCard(it) }
         }
+
+        TestCard(vm)
 
         ErrorText(vm.message)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -313,6 +333,146 @@ private fun HomeScreen(vm: MainViewModel) {
                 }
             }
         }
+    }
+}
+
+/**
+ * What the phone still has to allow. Red while USSD jobs can't run; each row opens
+ * the right permission prompt or Settings page. Hidden when all is done.
+ */
+@Composable
+private fun SetupCard(vm: MainViewModel) {
+    val context = LocalContext.current
+    val asked = rememberSaveable { mutableStateOf(setOf<String>()) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { vm.refreshChecks() }
+    val open = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { vm.refreshChecks() }
+    var accessDialog by rememberSaveable { mutableStateOf(true) }
+
+    fun launch(intent: Intent) {
+        try {
+            open.launch(intent)
+        } catch (e: ActivityNotFoundException) {
+            open.launch(Readiness.appInfo(context))
+        }
+    }
+
+    /** Ask once; if Android won't show the prompt again, open App info. */
+    fun request(key: Key, permissions: Array<String>) {
+        if (key.name in asked.value) launch(Readiness.appInfo(context))
+        else {
+            asked.value = asked.value + key.name
+            ask.launch(permissions)
+        }
+    }
+
+    fun fix(key: Key) = when (key) {
+        Key.USSD_ACCESS -> launch(Readiness.accessibilitySettings())
+        Key.PHONE -> request(key, Readiness.PHONE_PERMISSIONS)
+        Key.SMS -> request(key, Readiness.SMS_PERMISSIONS)
+        Key.NOTIFICATIONS -> request(key, arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+        Key.BATTERY -> launch(Readiness.batterySettings(context))
+        Key.SCREEN_LOCK -> launch(Readiness.securitySettings())
+    }
+
+    val missing = vm.checks.filter { !it.ok }
+    if (missing.isEmpty()) return
+    val blocking = missing.any { it.required }
+
+    if (accessDialog && missing.any { it.key == Key.USSD_ACCESS }) {
+        AlertDialog(
+            onDismissRequest = { accessDialog = false },
+            title = { Text("Turn on USSD access") },
+            text = {
+                Text(
+                    "To run bKash / Nagad / recharge jobs, this app must read the USSD menu and type the answers.\n\n" +
+                        "Settings → Accessibility → Installed apps → Telecom Server → On.\n\n" +
+                        "It only acts while one of its own jobs runs.\n\n" +
+                        "Greyed out or \"Restricted setting\"? Open App info → ⋮ (top right) → Allow restricted settings, then try again.",
+                )
+            },
+            confirmButton = {
+                Button(onClick = { accessDialog = false; fix(Key.USSD_ACCESS) }) { Text("Open Accessibility") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { accessDialog = false; launch(Readiness.appInfo(context)) }) { Text("App info") }
+                    TextButton(onClick = { accessDialog = false }) { Text("Later") }
+                }
+            },
+        )
+    }
+
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = if (blocking) Bad.copy(alpha = 0.10f) else Warn.copy(alpha = 0.10f)),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                if (blocking) "USSD jobs can't run yet" else "Recommended for a service phone",
+                fontWeight = FontWeight.Bold,
+                color = if (blocking) Bad else Warn,
+            )
+            missing.forEach { check ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(check.title + if (check.required) "  (required)" else "", fontWeight = FontWeight.Medium)
+                        Text(check.detail, color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { fix(check.key) }) { Text(if (check.key == Key.SCREEN_LOCK) "Open" else "Allow") }
+                }
+            }
+            if (missing.any { it.key == Key.USSD_ACCESS }) {
+                TextButton(onClick = { launch(Readiness.appInfo(context)) }) {
+                    Text("Accessibility blocked? App info → ⋮ → Allow restricted settings")
+                }
+            }
+        }
+    }
+}
+
+/** Dial a code through the job line and show the first answer (balance, menu …). */
+@Composable
+private fun TestCard(vm: MainViewModel) {
+    val result by AgentState.testResult.collectAsState()
+    val slots = vm.phone?.sims?.map { it.slot }?.distinct()?.sorted().orEmpty().ifEmpty { listOf(1) }
+    var code by rememberSaveable { mutableStateOf("") }
+    var slot by rememberSaveable { mutableStateOf(slots.first()) }
+
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Test USSD", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Checks that the phone can dial and read the menu. Use a code that only shows info (balance, menu); " +
+                    "the app closes it after the first answer.",
+                color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = code, onValueChange = { code = it.filter { c -> c.isDigit() || c == '*' || c == '#' }.take(30) },
+                    label = { Text("Code") }, placeholder = { Text("*566#") }, singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                )
+                slots.forEach { s ->
+                    if (s == slot) Button(onClick = { slot = s }) { Text("SIM $s") }
+                    else OutlinedButton(onClick = { slot = s }) { Text("SIM $s") }
+                }
+            }
+            Button(onClick = { vm.testUssd(code, slot) }, enabled = code.isNotBlank()) { Text("Run test") }
+            result?.let { Text(it, fontFamily = FontFamily.Monospace, fontSize = 13.sp) }
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: String, detail: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(detail, color = MaterialTheme.colorScheme.secondary, fontSize = 13.sp)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 

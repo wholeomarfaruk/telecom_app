@@ -42,6 +42,11 @@ class Store(context: Context) {
         get() = prefs.getString(K_USER, null)
         set(value) = prefs.edit().putString(K_USER, value).apply()
 
+    /** Send every received SMS to the server (on by default; the admin's own phone may turn it off). */
+    var forwardSms: Boolean
+        get() = prefs.getBoolean(K_FORWARD_SMS, true)
+        set(value) = prefs.edit().putBoolean(K_FORWARD_SMS, value).apply()
+
     val signedIn: Boolean
         get() = token != null && server != null
 
@@ -62,6 +67,7 @@ class Store(context: Context) {
         const val K_SERVER = "server"
         const val K_TOKEN = "token"
         const val K_USER = "user_name"
+        const val K_FORWARD_SMS = "forward_sms"
 
         fun open(context: Context): SharedPreferences = try {
             create(context)

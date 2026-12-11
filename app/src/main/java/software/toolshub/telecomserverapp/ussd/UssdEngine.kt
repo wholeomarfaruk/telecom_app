@@ -1,0 +1,227 @@
+package software.toolshub.telecomserverapp.ussd
+
+import android.content.Context
+import android.os.PowerManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Runs one USSD job: dial → for each screen check the issue rules, then the step's
+ * "expect", type the step's value → read the result.
+ *
+ * The money rule: until the final step (the PIN) is sent, nothing has happened on the
+ * wallet, so any problem is "failed" and staff may simply send again. After it, an
+ * unclear end is "waiting": the server waits for the wallet's SMS or staff check.
+ *
+ * Never logs a typed value: the PIN goes only into the dialog.
+ */
+class UssdEngine(private val context: Context, private val log: (String) -> Unit) {
+
+    private class Outcome(val result: UssdResult) : Exception()
+
+    suspend fun run(job: UssdJob): UssdResult {
+        val service = UssdAccessibilityService.current
+            ?: return failed(null, "USSD access is off on the phone (Settings → Accessibility → Telecom Server)")
+        if (job.requiresPin && job.pin == null) return failed(null, "The job came without the PIN")
+
+        val steps = job.steps.toMutableList()
+        if (steps.firstOrNull()?.action != "dial") {
+            val code = job.ussdCode?.takeIf { it.isNotBlank() } ?: return failed(null, "The script has no USSD code to dial")
+            steps.add(0, UssdStep("dial", code, null, false))
+        }
+        // The step after which the wallet may have acted: the one marked final, else the last.
+        val finalIndex = steps.indexOfLast { it.final }.takeIf { it >= 0 } ?: steps.lastIndex
+
+        val session = Session(service, job, steps, finalIndex)
+        val wake = wakeScreen()
+        service.listening = true
+        return try {
+            withTimeout(job.timeoutSeconds * 1000L) { session.run() }
+        } catch (e: Outcome) {
+            e.result
+        } catch (e: TimeoutCancellationException) {
+            session.unsure("No USSD answer in ${job.timeoutSeconds} s")
+        } catch (e: DialError) {
+            failed(null, e.message ?: "Dial failed")
+        } catch (e: CancellationException) {
+            throw e   // the service is stopping
+        } catch (e: Exception) {
+            session.unsure("App error: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            service.listening = false
+            withContext(NonCancellable) {
+                // Leave no USSD session open on the phone.
+                delay(300)
+                if (service.readScreen() != null) service.closeDialog()
+            }
+            runCatching { wake?.release() }
+        }
+    }
+
+    private inner class Session(
+        val service: UssdAccessibilityService,
+        val job: UssdJob,
+        val steps: List<UssdStep>,
+        val finalIndex: Int,
+    ) {
+        var finalSent = false
+        var last: UssdScreen? = null
+        var retries = 0
+
+        /** After the PIN: waiting (the money may have gone). Before: failed (it can't have). */
+        fun unsure(why: String, screen: UssdScreen? = last): UssdResult =
+            if (finalSent) UssdResult(UssdResult.WAITING, screen?.text, "$why — after the PIN: check the wallet SMS")
+            else failed(screen?.text, "$why — before the PIN, nothing was sent")
+
+        private fun stop(result: UssdResult): Nothing = throw Outcome(result)
+
+        suspend fun run(): UssdResult {
+            dial()
+            var i = 1
+            var screens = 0
+            while (true) {
+                while (i < steps.size && steps[i].action == "wait") {
+                    delay(((steps[i].value?.toDoubleOrNull() ?: 2.0) * 1000).toLong().coerceIn(500, 30_000))
+                    i++
+                }
+
+                val screen = nextScreen()
+                if (++screens > MAX_SCREENS) stop(unsure("Too many USSD screens", screen))
+                log("Screen ${screens}: ${screen.text.replace('\n', ' ').take(90)}")
+
+                // 1. Issue rules first, on every screen. A reply keeps the same step.
+                val rule = job.rules.firstOrNull { it.match.containsMatchIn(screen.text) }
+                if (rule != null) {
+                    var handled = true
+                    when (rule.action) {
+                        "abort" -> stop(failed(screen.text, firstLine(screen.text)))
+                        "wait" -> stop(unsure(firstLine(screen.text), screen))
+                        "ask_user" -> stop(unsure("Needs staff input: ${firstLine(screen.text)}", screen))
+                        "reply" -> {
+                            val secret = rule.value.orEmpty().contains("PIN", true)
+                            send(renderValue(rule.value.orEmpty(), job.pin), screen, secret)
+                            if (secret) finalSent = true
+                        }
+                        "reply_option" -> {
+                            val option = optionNumber(screen.text, rule.value.orEmpty())
+                                ?: stop(unsure("Menu option \"${rule.value}\" not on the screen", screen))
+                            send(option, screen, secret = false)
+                        }
+                        "retry" -> {
+                            if (finalSent || retries >= 1) stop(unsure("USSD asked to try again", screen))
+                            retries++
+                            log("Retrying the USSD from the start")
+                            service.closeDialog()
+                            delay(3_000)
+                            dial()
+                            i = 1
+                        }
+                        else -> handled = false
+                    }
+                    if (handled) continue
+                }
+
+                // 2. A phone/network error dialog (no input box).
+                if (!screen.hasInput && USSD_ERROR.containsMatchIn(screen.text)) stop(unsure(firstLine(screen.text), screen))
+
+                // 3. All steps sent: this screen is the result.
+                if (i >= steps.size) stop(result(screen))
+
+                // 4. The next step.
+                val step = steps[i]
+                if (step.expect != null && !step.expect.containsMatchIn(screen.text)) {
+                    stop(unsure("Unexpected USSD screen: ${firstLine(screen.text)}", screen))
+                }
+                if (step.action != "reply") stop(unsure("Step ${i + 1} (${step.action}) can't run inside a USSD session", screen))
+                if (!screen.hasInput) stop(unsure("The USSD menu ended early: ${firstLine(screen.text)}", screen))
+
+                send(renderValue(step.value.orEmpty(), job.pin), screen, secret = step.value.orEmpty().contains("PIN", true))
+                if (i >= finalIndex) finalSent = true
+                i++
+            }
+        }
+
+        private fun dial() {
+            last = null
+            service.drain()
+            log("Dialing ${steps[0].value} on SIM ${job.slot}")
+            SimDialer.dial(context, steps[0].value.orEmpty(), job.slot)
+            if (finalIndex == 0) finalSent = true   // a one-shot code ("*247*…#") acts on dial
+        }
+
+        /** Type and press Send. Typed values are never logged (PIN). */
+        private suspend fun send(value: String, screen: UssdScreen, secret: Boolean) {
+            if (!service.type(value)) stop(unsure("Couldn't type into the USSD dialog", screen))
+            delay(250)
+            if (!service.pressSend()) stop(unsure("Couldn't press Send on the USSD dialog", screen))
+            log(if (secret) "→ (PIN sent)" else "→ sent ${value.length} characters")
+        }
+
+        /** The next dialog that is new: another window, or new text in the same one. */
+        private suspend fun nextScreen(): UssdScreen {
+            while (true) {
+                val screen = withTimeoutOrNull(SCREEN_WAIT_MS) { service.screens.receive() }
+                    ?: service.readScreen()?.takeIf { it.isNew() }
+                    ?: stop(unsure("No USSD answer"))
+                if (screen.isNew()) {
+                    last = screen
+                    return screen
+                }
+            }
+        }
+
+        private fun UssdScreen.isNew(): Boolean {
+            val before = last ?: return true
+            return windowId != before.windowId || text != before.text
+        }
+
+        private fun result(screen: UssdScreen): UssdResult {
+            val text = screen.text
+            val trx = TRX_ID.find(text)?.groupValues?.get(1)
+            val balance = BALANCE.find(text)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
+            return when {
+                FAIL_WORDS.containsMatchIn(text) -> failed(text, firstLine(text))
+                SUCCESS_WORDS.containsMatchIn(text) -> UssdResult(UssdResult.SUCCESSFUL, text, null, trx, balance)
+                // Sent, but the wallet didn't say "successful": let the SMS / staff confirm.
+                else -> UssdResult(UssdResult.WAITING, text, "No clear success on the USSD — waiting for the wallet SMS", trx, balance)
+            }
+        }
+    }
+
+    private fun failed(response: String?, reason: String) = UssdResult(UssdResult.FAILED, response, reason)
+
+    /** Turn the screen on for the dialog (the phone may be idle). */
+    @Suppress("DEPRECATION")
+    private fun wakeScreen(): PowerManager.WakeLock? = runCatching {
+        context.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "telecom:ussd")
+            .apply { acquire(10 * 60 * 1000L) }
+    }.getOrNull()
+
+    companion object {
+        private const val SCREEN_WAIT_MS = 45_000L
+        private const val MAX_SCREENS = 25
+
+        val USSD_ERROR = Regex("(?i)connection problem|invalid mmi|unknown application|ussd.{0,20}(error|fail|cancel)|network (busy|error|not available)|service (not available|unavailable)|try again later|no response")
+        val FAIL_WORDS = Regex("(?i)unsuccessful|not successful|failed|failure|declined|insufficient|incorrect|wrong pin|invalid|rejected|ব্যর্থ")
+        val SUCCESS_WORDS = Regex("(?i)success|completed|সফল")
+        private val TRX_ID = Regex("(?i)trx\\.?\\s*id\\s*[:\\-]?\\s*([A-Z0-9]{6,20})")
+        private val BALANCE = Regex("(?i)balance[^0-9]{0,20}([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
+
+        fun firstLine(text: String): String = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(200)
+
+        /** "3. Send Money" → "3" for the label "send money" (text or regex). */
+        fun optionNumber(screen: String, label: String): String? {
+            if (label.isBlank()) return null
+            val wanted = UssdJob.regexOrNull("(?i)$label")
+            return Regex("""(?m)^\s*(\d{1,2})\s*[.):-]\s*(.+)$""").findAll(screen)
+                .firstOrNull { m -> wanted?.containsMatchIn(m.groupValues[2]) ?: m.groupValues[2].contains(label, true) }
+                ?.groupValues?.get(1)
+        }
+    }
+}
