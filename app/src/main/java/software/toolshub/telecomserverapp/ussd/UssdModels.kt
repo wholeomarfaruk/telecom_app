@@ -109,6 +109,8 @@ data class UssdResult(
     val reason: String?,
     val trxId: String? = null,
     val balance: Double? = null,
+    /** What the wallet took, as the screen says ("Fee Tk 5.00"). */
+    val fee: Double? = null,
 ) {
     fun toJson(msgId: String, transaction: String?): JsonObject = buildJsonObject {
         put("msg_id", msgId)
@@ -118,6 +120,7 @@ data class UssdResult(
         reason?.let { put("reason", it.take(250)) }
         trxId?.let { put("trx_id", it.take(40)) }
         balance?.let { put("balance", it) }
+        fee?.let { put("fee", it) }
     }
 
     companion object {

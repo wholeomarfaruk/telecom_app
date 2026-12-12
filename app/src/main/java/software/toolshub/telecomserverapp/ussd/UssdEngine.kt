@@ -204,12 +204,13 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         private fun result(screen: UssdScreen): UssdResult {
             val text = screen.text
             val trx = TRX_ID.find(text)?.groupValues?.get(1)
-            val balance = BALANCE.find(text)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
+            val balance = money(BALANCE, text)
+            val fee = money(FEE, text)
             return when {
                 FAIL_WORDS.containsMatchIn(text) -> failed(text, firstLine(text))
-                SUCCESS_WORDS.containsMatchIn(text) -> UssdResult(UssdResult.SUCCESSFUL, text, null, trx, balance)
+                SUCCESS_WORDS.containsMatchIn(text) -> UssdResult(UssdResult.SUCCESSFUL, text, null, trx, balance, fee)
                 // Sent, but the wallet didn't say "successful": let the SMS / staff confirm.
-                else -> UssdResult(UssdResult.WAITING, text, "No clear success on the USSD — waiting for the wallet SMS", trx, balance)
+                else -> UssdResult(UssdResult.WAITING, text, "No clear success on the USSD — waiting for the wallet SMS", trx, balance, fee)
             }
         }
     }
@@ -233,6 +234,11 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         val SUCCESS_WORDS = Regex("(?i)success|completed|সফল")
         private val TRX_ID = Regex("(?i)trx\\.?\\s*id\\s*[:\\-]?\\s*([A-Z0-9]{6,20})")
         private val BALANCE = Regex("(?i)balance[^0-9]{0,20}([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
+        // "Fee Tk 5.00", "Charge: Tk 5" (same words the server's SMS reader uses).
+        private val FEE = Regex("(?i)\\b(?:fee|charge)\\s*:?\\s*(?:tk|bdt|৳)?\\.?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
+
+        private fun money(pattern: Regex, text: String): Double? =
+            pattern.find(text)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
 
         fun firstLine(text: String): String = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(200)
 
