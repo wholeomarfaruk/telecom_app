@@ -28,6 +28,9 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         val service = UssdAccessibilityService.current
             ?: return failed(null, "USSD access is off on the phone (Settings → Accessibility → Telecom Server)")
         if (job.requiresPin && job.pin == null) return failed(null, "The job came without the PIN")
+        job.badPatterns.firstOrNull()?.let {
+            return failed(null, "This regex doesn't work on Android, fix it in the script / rules: $it")
+        }
 
         val steps = job.steps.toMutableList()
         if (steps.firstOrNull()?.action != "dial") {

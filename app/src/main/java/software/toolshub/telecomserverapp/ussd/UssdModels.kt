@@ -42,6 +42,8 @@ class UssdJob(
     val requiresPin: Boolean,
     val pin: String?,
     val label: String,
+    /** Server patterns Android's regex engine refused: the job must not run without them. */
+    val badPatterns: List<String> = emptyList(),
 ) {
     override fun toString(): String = "UssdJob($label)"   // never the PIN
 
@@ -49,7 +51,12 @@ class UssdJob(
         /** null when the message can't be a job (no slot / no steps). */
         fun from(msgId: String, data: JsonObject): UssdJob? {
             val slot = data.int("slot") ?: return null
-            val steps = data.arr("steps").orEmpty().mapNotNull { (it as? JsonObject)?.toStep() }
+            val bad = mutableListOf<String>()
+            fun compile(pattern: String?): Regex? = pattern?.takeIf { it.isNotBlank() }?.let { p ->
+                regexOrNull(p).also { if (it == null) bad += p }
+            }
+            val steps = data.arr("steps").orEmpty().mapNotNull { (it as? JsonObject)?.toStep(::compile) }
+            val rules = data.arr("rules").orEmpty().mapNotNull { (it as? JsonObject)?.toRule(::compile) }
             val ussd = data.str("ussd_code")
             if (steps.isEmpty() && ussd.isNullOrBlank()) return null
             return UssdJob(
@@ -58,11 +65,12 @@ class UssdJob(
                 slot = slot,
                 ussdCode = ussd,
                 steps = steps,
-                rules = data.arr("rules").orEmpty().mapNotNull { (it as? JsonObject)?.toRule() },
+                rules = rules,
                 timeoutSeconds = (data.int("timeout_seconds") ?: 120).coerceIn(30, 600),
                 requiresPin = data.bool("requires_pin") ?: false,
                 pin = data.str("pin")?.takeIf { it.isNotEmpty() },
                 label = listOfNotNull(data.str("wallet"), data.str("action"), data.str("transaction")).joinToString(" · "),
+                badPatterns = bad,
             )
         }
 
@@ -73,13 +81,13 @@ class UssdJob(
             timeoutSeconds = 60, requiresPin = false, pin = null, label = "Test $code",
         )
 
-        private fun JsonObject.toStep(): UssdStep? {
+        private fun JsonObject.toStep(compile: (String?) -> Regex?): UssdStep? {
             val action = str("action") ?: return null
-            return UssdStep(action, plain("value"), regexOrNull(str("expect")), bool("final") ?: false)
+            return UssdStep(action, plain("value"), compile(str("expect")), bool("final") ?: false)
         }
 
-        private fun JsonObject.toRule(): UssdRule? {
-            val match = regexOrNull(str("match")) ?: return null
+        private fun JsonObject.toRule(compile: (String?) -> Regex?): UssdRule? {
+            val match = compile(str("match")) ?: return null
             return UssdRule(match, str("action") ?: return null, plain("value"))
         }
 
@@ -119,9 +127,12 @@ data class UssdResult(
     }
 }
 
+/** Android's regex engine (ICU) needs every brace escaped, unlike desktop Java. */
+private val PLACEHOLDER = Regex("""\{\{\s*([A-Za-z_]+)\s*(?:\|([^\}]*))?\}\}""")
+
 /** {{PIN}} → the PIN; {{name|default}} → default; any other {{name}} → "". The server fills the rest. */
 fun renderValue(value: String, pin: String?): String =
-    Regex("""\{\{\s*([A-Za-z_]+)\s*(?:\|([^}]*))?}}""").replace(value) { m ->
+    PLACEHOLDER.replace(value) { m ->
         when {
             m.groupValues[1].equals("PIN", ignoreCase = true) -> pin.orEmpty()
             else -> m.groupValues[2]

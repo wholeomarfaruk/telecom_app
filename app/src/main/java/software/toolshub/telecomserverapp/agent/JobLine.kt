@@ -74,10 +74,13 @@ class JobLine(
     /** False when this msg_id was already taken (a re-send). */
     fun enqueue(job: UssdJob): Boolean {
         if (!job.isTest && !store.markSeen(job.msgId)) return false
+        // Decide "queued" before handing it over: on the main thread the worker may
+        // start it at once, and must not be followed by a stale "queued (#0)".
+        val busy = running != null || waiting.isNotEmpty()
         waiting.add(job)
+        if (busy) status(job.msgId, "queued", waiting.size)
         line.trySend(job)
         publish()
-        if (running != null || waiting.size > 1) status(job.msgId, "queued", waiting.indexOf(job) + 1)
         return true
     }
 
