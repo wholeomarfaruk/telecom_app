@@ -14,10 +14,8 @@ import software.toolshub.telecomserverapp.util.parseObject
 import software.toolshub.telecomserverapp.util.str
 
 /**
- * A small Pusher-protocol client (Laravel Reverb) on an OkHttp WebSocket.
- * Our events are named "app-…" without the "client-" prefix Pusher libraries
- * insist on, which is why this is hand-made. One instance = one connection;
- * reconnecting makes a new one.
+ * A small Pusher-protocol client (Laravel Reverb or Pusher Channels) on an
+ * OkHttp WebSocket. One instance = one connection; reconnecting makes a new one.
  */
 class PusherSocket(
     private val http: OkHttpClient,
@@ -63,10 +61,14 @@ class PusherSocket(
             put("channel", channel)
         })
 
-    /** {"event": …, "channel": …, "data": {…}} — data as an object, as the server wants. */
+    /**
+     * {"event": …, "channel": …, "data": {…}} — data as an object, as the server wants.
+     * Our "app-…" events go out as "client-app-…": Pusher Channels only takes
+     * client events with that prefix, and the server accepts both names.
+     */
     fun send(event: String, channel: String?, data: JsonObject): Boolean {
         val frame = buildJsonObject {
-            put("event", event)
+            put("event", if (event.startsWith("app-")) "client-$event" else event)
             channel?.let { put("channel", it) }
             put("data", data)
         }
