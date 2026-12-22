@@ -22,7 +22,7 @@ data class Check(
     val required: Boolean,
 )
 
-enum class Key { USSD_ACCESS, PHONE, SMS, NOTIFICATIONS, BATTERY, SCREEN_LOCK }
+enum class Key { USSD_ACCESS, PHONE, SMS, WALLET_NOTICES, NOTIFICATIONS, BATTERY, SCREEN_LOCK }
 
 /**
  * What a service phone needs, in the order to fix it:
@@ -55,6 +55,11 @@ object Readiness {
             Key.SMS, "SMS",
             "Sends the wallet's SMS to the server (it confirms payments) and sends SMS for the shop.",
             SMS_PERMISSIONS.all { granted(context, it) }, required = false,
+        ))
+        add(Check(
+            Key.WALLET_NOTICES, "Wallet app notifications",
+            "Things done on the bKash / Nagad app send no SMS. This reads only the wallet apps' notifications and sends them to the server. Settings → Notification access → Telecom Server.",
+            software.toolshub.telecomserverapp.sms.WalletNoticeListener.isEnabled(context), required = false,
         ))
         if (Build.VERSION.SDK_INT >= 33) {
             add(Check(
@@ -93,4 +98,6 @@ object Readiness {
         Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", context.packageName, null))
 
     fun securitySettings() = Intent(Settings.ACTION_SECURITY_SETTINGS)
+
+    fun notificationAccessSettings() = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
 }

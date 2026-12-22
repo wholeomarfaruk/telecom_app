@@ -43,7 +43,7 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         val session = Session(service, job, steps, finalIndex)
         val wake = wakeScreen()
         service.listening = true
-        return try {
+        val result = try {
             withTimeout(job.timeoutSeconds * 1000L) { session.run() }
         } catch (e: Outcome) {
             e.result
@@ -64,6 +64,8 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             }
             runCatching { wake?.release() }
         }
+        // Every screen of the session goes to the server's timeline (the PIN never does).
+        return if (session.trail.isEmpty()) result else result.copy(screens = session.trail.toList())
     }
 
     private inner class Session(
@@ -74,7 +76,6 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
     ) {
         var finalSent = false
         var last: UssdScreen? = null
-        var retries = 0
 
         /**
          * The "expect" of the last step sent: the screen that follows it must match.
@@ -82,6 +83,15 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
          * can come in between.
          */
         var expected: Regex? = null
+
+        /** The whole USSD conversation: each screen, and what was dialed / sent ("→ (PIN)" for the PIN). */
+        val trail = mutableListOf<String>()
+
+        private fun note(line: String) {
+            if (trail.size >= MAX_TRAIL) return
+            val pin = job.pin?.takeIf { it.length >= 4 }
+            trail.add((if (pin != null) line.replace(pin, "****") else line).take(500))
+        }
 
         /** After the PIN: waiting (the money may have gone). Before: failed (it can't have). */
         fun unsure(why: String, screen: UssdScreen? = last): UssdResult =
@@ -103,6 +113,7 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                 val screen = nextScreen()
                 if (++screens > MAX_SCREENS) stop(unsure("Too many USSD screens", screen))
                 log("Screen ${screens}: ${screen.text.replace('\n', ' ').take(90)}")
+                note(screen.text)
 
                 // 1. Issue rules first, on every screen. A reply keeps the same step.
                 val rule = job.rules.firstOrNull { it.match.containsMatchIn(screen.text) }
@@ -117,7 +128,16 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                                 failed(screen.text, firstLine(screen.text))
                             },
                         )
-                        "wait" -> stop(unsure(firstLine(screen.text), screen))
+                        "wait" -> stop(
+                            // value "always": a "repeat" notice ("Possible duplicate request", "… within
+                            // 3 minutes …"): the same one most likely went already — waiting even
+                            // before the PIN, never failed. Otherwise: after the PIN waiting, before failed.
+                            if (rule.value?.trim().equals("always", ignoreCase = true)) {
+                                UssdResult(UssdResult.WAITING, screen.text, "${firstLine(screen.text)} — the same one may have gone already: waiting for the wallet SMS")
+                            } else {
+                                unsure(firstLine(screen.text), screen)
+                            },
+                        )
                         "ask_user" -> stop(unsure("Needs staff input: ${firstLine(screen.text)}", screen))
                         "reply" -> {
                             val secret = rule.value.orEmpty().contains("PIN", true)
@@ -130,13 +150,13 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                             send(option, screen, secret = false)
                         }
                         "retry" -> {
-                            if (finalSent || retries >= 1) stop(unsure("USSD asked to try again", screen))
-                            retries++
-                            log("Retrying the USSD from the start")
-                            service.closeDialog()
-                            delay(3_000)
-                            dial()
-                            i = 1
+                            // Never after the PIN (money may have gone): unsure → waiting for the SMS.
+                            // Before the PIN a last failed try is "failed, nothing was sent".
+                            if (finalSent || job.attempts >= MAX_RETRIES) stop(unsure("USSD asked to try again: ${firstLine(screen.text)}", screen))
+                            // Not here: the job line puts it at the end and the phone runs its other
+                            // jobs meanwhile. value = seconds before this one may run again ("5"), default 3, 1–60.
+                            val waitSeconds = (rule.value?.trim()?.toIntOrNull() ?: 3).coerceIn(1, 60)
+                            stop(UssdResult.retryLater(screen.text, firstLine(screen.text), waitSeconds))
                         }
                         else -> handled = false
                     }
@@ -170,6 +190,7 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             last = null
             service.drain()
             log("Dialing ${steps[0].value} on SIM ${job.slot}")
+            note("Dial ${steps[0].value.orEmpty()}")
             SimDialer.dial(context, steps[0].value.orEmpty(), job.slot)
             expected = steps[0].expect
             if (finalIndex == 0) finalSent = true   // a one-shot code ("*247*…#") acts on dial
@@ -181,6 +202,7 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             delay(250)
             if (!service.pressSend()) stop(unsure("Couldn't press Send on the USSD dialog", screen))
             log(if (secret) "→ (PIN sent)" else "→ sent ${value.length} characters")
+            note(if (secret) "→ (PIN)" else "→ $value")
         }
 
         /** The next dialog that is new: another window, or new text in the same one. */
@@ -228,6 +250,8 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
     companion object {
         private const val SCREEN_WAIT_MS = 45_000L
         private const val MAX_SCREENS = 25
+        const val MAX_TRAIL = 30     // screens + replies kept for the server's timeline
+        const val MAX_RETRIES = 1   // "retry" rule: a job goes back in the line once; then failed, staff check and Send again. Never after the PIN
 
         val USSD_ERROR = Regex("(?i)connection problem|invalid mmi|unknown application|ussd.{0,20}(error|fail|cancel)|network (busy|error|not available)|service (not available|unavailable)|try again later|no response")
         val FAIL_WORDS = Regex("(?i)unsuccessful|not successful|failed|failure|declined|insufficient|incorrect|wrong pin|invalid|rejected|ব্যর্থ")

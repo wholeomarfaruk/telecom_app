@@ -2,7 +2,9 @@ package software.toolshub.telecomserverapp.ussd
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -46,6 +48,9 @@ class UssdJob(
     val badPatterns: List<String> = emptyList(),
 ) {
     override fun toString(): String = "UssdJob($label)"   // never the PIN
+
+    /** How many times a "retry" rule put it back in the line (the job line counts). */
+    var attempts: Int = 0
 
     companion object {
         /** null when the message can't be a job (no slot / no steps). */
@@ -111,6 +116,10 @@ data class UssdResult(
     val balance: Double? = null,
     /** What the wallet took, as the screen says ("Fee Tk 5.00"). */
     val fee: Double? = null,
+    /** RETRY_LATER only: seconds before the job line runs it again. */
+    val retryAfterSeconds: Int = 0,
+    /** Every screen of the session and what was sent ("→ (PIN)"), for the server's timeline. */
+    val screens: List<String> = emptyList(),
 ) {
     fun toJson(msgId: String, transaction: String?): JsonObject = buildJsonObject {
         put("msg_id", msgId)
@@ -121,12 +130,17 @@ data class UssdResult(
         trxId?.let { put("trx_id", it.take(40)) }
         balance?.let { put("balance", it) }
         fee?.let { put("fee", it) }
+        if (screens.isNotEmpty()) put("screens", buildJsonArray { screens.take(30).forEach { add(it.take(500)) } })
     }
 
     companion object {
         const val SUCCESSFUL = "successful"
         const val FAILED = "failed"
         const val WAITING = "waiting"
+        /** Never sent to the server: the job line puts the job back (a "retry" rule, before the PIN). */
+        const val RETRY_LATER = "retry_later"
+
+        fun retryLater(screen: String?, why: String, seconds: Int) = UssdResult(RETRY_LATER, screen, why, retryAfterSeconds = seconds)
     }
 }
 

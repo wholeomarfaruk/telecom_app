@@ -372,6 +372,7 @@ private fun SetupCard(vm: MainViewModel) {
         Key.NOTIFICATIONS -> request(key, arrayOf(Manifest.permission.POST_NOTIFICATIONS))
         Key.BATTERY -> launch(Readiness.batterySettings(context))
         Key.SCREEN_LOCK -> launch(Readiness.securitySettings())
+        Key.WALLET_NOTICES -> launch(Readiness.notificationAccessSettings())
     }
 
     val missing = vm.checks.filter { !it.ok }

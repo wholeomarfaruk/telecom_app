@@ -9,6 +9,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import software.toolshub.telecomserverapp.net.Api
@@ -26,6 +28,9 @@ import software.toolshub.telecomserverapp.util.parseObject
  *
  *  - a msg_id runs once, ever (kept on disk): a re-sent job.assign is acked, not run;
  *  - the server hears "queued (#n)" / "running" (app-job-status);
+ *  - a "retry" rule (e.g. "Connection problem or invalid MMI code", before the PIN)
+ *    puts the job at the end of the line: the other jobs run, it runs again after
+ *    its wait, at most UssdEngine.MAX_RETRIES times; the server hears "queued" + a note;
  *  - every result is kept on disk until the server confirms it (POST /phone/job-result),
  *    so a result made while offline still arrives;
  *  - jobs themselves (with the PIN) live in memory only: after an app restart the
@@ -45,6 +50,10 @@ class JobLine(
     private val line = Channel<UssdJob>(Channel.UNLIMITED)
     private val waiting = mutableListOf<UssdJob>()
     private var running: UssdJob? = null
+    /** Why a job waits again (retry rule), sent with each "queued" until it runs. */
+    private val notes = mutableMapOf<String, String>()
+    /** The USSD screens of the try that is put back: sent once, with its first "queued", for the timeline. */
+    private val triedScreens = mutableMapOf<String, List<String>>()
 
     fun start() {
         scope.launch {
@@ -103,6 +112,7 @@ class JobLine(
 
     private suspend fun run(job: UssdJob) {
         running = job
+        notes.remove(job.msgId)
         publish()
         if (!job.isTest) status(job.msgId, "running")
         AgentState.log("▶ ${job.label}")
@@ -114,6 +124,10 @@ class JobLine(
 
         running = null
         publish()
+        if (result.status == UssdResult.RETRY_LATER && !job.isTest) {
+            retryLater(job, result)
+            return
+        }
         AgentState.log("■ ${job.label}: ${result.status}${result.reason?.let { " — $it" } ?: ""}")
         if (job.isTest) {
             AgentState.testResult.value = "${result.status.uppercase()}\n${result.response ?: result.reason.orEmpty()}"
@@ -122,6 +136,25 @@ class JobLine(
         store.saveResult(job.msgId, result.toJson(job.msgId, job.transaction))
         status(job.msgId, "done")
         deliverResults()
+    }
+
+    /**
+     * Back to the end of the line: it counts as waiting at once (job.status says
+     * "queued", the server keeps waiting) and joins the line after its wait.
+     */
+    private fun retryLater(job: UssdJob, result: UssdResult) {
+        job.attempts++
+        val note = "${result.reason ?: "USSD problem"} — trying again in ${result.retryAfterSeconds} s (${job.attempts}/${UssdEngine.MAX_RETRIES})"
+        AgentState.log("↻ ${job.label}: $note")
+        notes[job.msgId] = note
+        if (result.screens.isNotEmpty()) triedScreens[job.msgId] = result.screens
+        waiting.add(job)
+        status(job.msgId, "queued", waiting.size)
+        publish()
+        scope.launch {
+            delay(result.retryAfterSeconds * 1000L)
+            line.trySend(job)
+        }
     }
 
     private suspend fun deliverResults() {
@@ -146,6 +179,8 @@ class JobLine(
         put("msg_id", msgId)
         put("state", state)
         position?.let { put("position", it) }
+        if (state == "queued") notes[msgId]?.let { put("note", it.take(200)) }
+        if (state == "queued") triedScreens.remove(msgId)?.let { list -> put("screens", buildJsonArray { list.take(30).forEach { add(it.take(500)) } }) }
     }
 
     private fun publish() {
