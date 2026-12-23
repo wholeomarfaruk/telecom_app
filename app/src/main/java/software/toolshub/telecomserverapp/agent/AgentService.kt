@@ -22,6 +22,7 @@ import kotlinx.serialization.json.put
 import software.toolshub.telecomserverapp.TelecomApp
 import software.toolshub.telecomserverapp.net.ApiResult
 import software.toolshub.telecomserverapp.sms.SmsOutbox
+import software.toolshub.telecomserverapp.share.ProofOutbox
 import software.toolshub.telecomserverapp.sms.SmsSender
 import software.toolshub.telecomserverapp.ussd.UssdJob
 import software.toolshub.telecomserverapp.util.bool
@@ -79,6 +80,7 @@ class AgentService : LifecycleService() {
             while (isActive) {
                 heartbeat()
                 SmsOutbox.flush(this@AgentService)
+                ProofOutbox.flush(this@AgentService)   // shared receipts that waited for the server
                 delay(60_000)
             }
         }

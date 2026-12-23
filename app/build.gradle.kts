@@ -61,4 +61,5 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.security.crypto)
     implementation(libs.zxing.android.embedded)
+    implementation(libs.mlkit.text.recognition)
 }

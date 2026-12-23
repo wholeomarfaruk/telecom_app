@@ -10,8 +10,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import software.toolshub.telecomserverapp.BuildConfig
 import software.toolshub.telecomserverapp.data.DeviceInfo
@@ -19,6 +21,7 @@ import software.toolshub.telecomserverapp.data.Store
 import software.toolshub.telecomserverapp.sim.SimSlot
 import software.toolshub.telecomserverapp.util.parseObject
 import software.toolshub.telecomserverapp.util.str
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** What a call returned: 2xx (Ok, with its HTTP status), or the server's error code + message. */
@@ -109,6 +112,38 @@ class Api(private val store: Store) {
     /** "app-job-status" over HTTP. */
     suspend fun jobStatus(state: JsonObject): ApiResult = call("POST", "/phone/job-status", state)
 
+    /**
+     * A wallet app receipt shared to the app (multipart): the picture + id, package,
+     * text (shared with it), ocr (read on the phone), shared_at.
+     */
+    suspend fun proof(meta: JsonObject, image: File?): ApiResult = withContext(Dispatchers.IO) {
+        val url = store.server?.trim()?.trimEnd('/')?.let { "$it/api/phone/proof" }
+            ?: return@withContext ApiResult.Fail(0, "no_server", "Server address is not set")
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM).apply {
+            listOf("id", "package", "text", "ocr", "shared_at").forEach { key ->
+                meta.str(key)?.takeIf { it.isNotEmpty() }?.let { addFormDataPart(key, it) }
+            }
+            if (image != null) {
+                val mime = meta.str("mime")?.takeIf { it.startsWith("image/") } ?: "image/png"
+                val ext = mime.substringAfter('/').substringBefore(';').ifEmpty { "png" }
+                addFormDataPart("image", "receipt.$ext", image.asRequestBody(mime.toMediaType()))
+            }
+        }.build()
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .header("Accept", "application/json")
+                .apply { store.token?.let { header("Authorization", "Bearer $it") } }
+                .post(body)
+                .build()
+            execute(request)
+        } catch (e: IllegalArgumentException) {
+            ApiResult.Fail(0, "bad_url", "Not a valid server address: $url")
+        } catch (e: Exception) {
+            ApiResult.Fail(0, "network", "Can't reach the server (${e.message ?: e.javaClass.simpleName})")
+        }
+    }
+
     /** Pusher private-channel auth: {"auth": "key:signature"}. */
     suspend fun socketAuth(authUrl: String, socketId: String, channel: String): ApiResult =
         call("POST", "", buildJsonObject {
@@ -140,19 +175,22 @@ class Api(private val store: Store) {
                 }
                 .build()
 
-            http.newCall(request).execute().use { response ->
-                val json = parseObject(response.body?.string()) ?: JsonObject(emptyMap())
-                if (response.isSuccessful) {
-                    ApiResult.Ok(response.code, json)
-                } else {
-                    val message = json.str("message") ?: "Server error (HTTP ${response.code})"
-                    ApiResult.Fail(response.code, json.str("code"), message)
-                }
-            }
+            execute(request)
         } catch (e: IllegalArgumentException) {
             ApiResult.Fail(0, "bad_url", "Not a valid server address: $url")
         } catch (e: Exception) {
             ApiResult.Fail(0, "network", "Can't reach the server (${e.message ?: e.javaClass.simpleName})")
         }
     }
+
+    private fun execute(request: Request): ApiResult =
+        http.newCall(request).execute().use { response ->
+            val json = parseObject(response.body?.string()) ?: JsonObject(emptyMap())
+            if (response.isSuccessful) {
+                ApiResult.Ok(response.code, json)
+            } else {
+                val message = json.str("message") ?: "Server error (HTTP ${response.code})"
+                ApiResult.Fail(response.code, json.str("code"), message)
+            }
+        }
 }

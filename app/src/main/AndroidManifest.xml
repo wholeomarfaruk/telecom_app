@@ -45,6 +45,32 @@
             </intent-filter>
         </activity>
 
+        <!-- Share → Telecom server: a wallet app receipt (bKash's "Share", or a screenshot
+             from the gallery) goes to the server for POS. No screen of its own. -->
+        <activity
+            android:name=".share.ShareReceiverActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:label="Send to Telecom server"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
         <!-- The QR scanner (ZXing): follow the phone's rotation instead of landscape only. -->
         <activity
             android:name="com.journeyapps.barcodescanner.CaptureActivity"
