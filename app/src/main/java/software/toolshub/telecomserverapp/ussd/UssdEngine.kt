@@ -189,9 +189,13 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         private fun dial() {
             last = null
             service.drain()
-            log("Dialing ${steps[0].value} on SIM ${job.slot}")
-            note("Dial ${steps[0].value.orEmpty()}")
-            SimDialer.dial(context, steps[0].value.orEmpty(), job.slot)
+            // A one-shot code may carry the PIN ("*555*017…*50*{{PIN}}#"): filled only for the dialer,
+            // shown as (PIN) everywhere else.
+            val code = steps[0].value.orEmpty()
+            val shown = PIN_SLOT.replace(code, "(PIN)")
+            log("Dialing $shown on SIM ${job.slot}")
+            note("Dial $shown")
+            SimDialer.dial(context, renderValue(code, job.pin), job.slot)
             expected = steps[0].expect
             if (finalIndex == 0) finalSent = true   // a one-shot code ("*247*…#") acts on dial
         }
@@ -256,6 +260,8 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         val USSD_ERROR = Regex("(?i)connection problem|invalid mmi|unknown application|ussd.{0,20}(error|fail|cancel)|network (busy|error|not available)|service (not available|unavailable)|try again later|no response")
         val FAIL_WORDS = Regex("(?i)unsuccessful|not successful|failed|failure|declined|insufficient|incorrect|wrong pin|invalid|rejected|ব্যর্থ")
         val SUCCESS_WORDS = Regex("(?i)success|completed|সফল")
+        // Android's regex engine (ICU) needs the braces escaped.
+        private val PIN_SLOT = Regex("""\{\{\s*PIN\s*\}\}""", RegexOption.IGNORE_CASE)
         private val TRX_ID = Regex("(?i)trx\\.?\\s*id\\s*[:\\-]?\\s*([A-Z0-9]{6,20})")
         private val BALANCE = Regex("(?i)balance[^0-9]{0,20}([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
         // "Fee Tk 5.00", "Charge: Tk 5" (same words the server's SMS reader uses).
