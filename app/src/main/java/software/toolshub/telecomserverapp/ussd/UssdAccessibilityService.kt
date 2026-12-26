@@ -16,6 +16,8 @@ data class UssdScreen(
     val text: String,
     val hasInput: Boolean,
     val windowId: Int,
+    /** It has a dialog's own parts (OK / Cancel, message): not e.g. the screen of an incoming call. */
+    val isDialog: Boolean = true,
 )
 
 /**
@@ -79,11 +81,13 @@ class UssdAccessibilityService : AccessibilityService() {
         val texts = mutableListOf<String>()
         var hasInput = false
         var hasProgress = false
+        var isDialog = false
 
         fun walk(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 25) return
             val cls = node.className?.toString().orEmpty()
             val id = node.viewIdResourceName.orEmpty()
+            if (id in BUTTON_IDS || id == MESSAGE_ID) isDialog = true
             when {
                 node.isEditable || cls.endsWith("EditText") -> hasInput = true          // never read what is typed (PIN)
                 cls.endsWith("ProgressBar") -> hasProgress = true
@@ -97,7 +101,19 @@ class UssdAccessibilityService : AccessibilityService() {
         val text = texts.joinToString("\n")
         if (text.isBlank()) return null
         if (hasProgress && !hasInput && RUNNING.containsMatchIn(text)) return null   // still loading
-        return UssdScreen(text, hasInput, root.windowId)
+        return UssdScreen(text, hasInput, root.windowId, isDialog || hasInput)
+    }
+
+    /**
+     * Is a USSD dialog up, also the "USSD code running…" one that [readScreen] skips?
+     * The dialer app itself or a call screen is not one.
+     */
+    fun dialogUp(): Boolean {
+        val root = dialogRoot() ?: return false
+        return findNode(root) { node ->
+            node.viewIdResourceName.orEmpty().let { it in BUTTON_IDS || it == MESSAGE_ID } ||
+                node.className?.toString()?.endsWith("ProgressBar") == true
+        } != null
     }
 
     private fun dialogRoot(): AccessibilityNodeInfo? {
@@ -128,17 +144,17 @@ class UssdAccessibilityService : AccessibilityService() {
         return button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
-    /** End the USSD session: Cancel when it waits for input, else OK. */
+    /** End the USSD session: Cancel when it waits for input (never its Send), else OK. */
     fun closeDialog(): Boolean {
         val root = dialogRoot() ?: return false
         val hasInput = findNode(root) { it.isEditable } != null
-        val ids = if (hasInput) listOf("android:id/button2", "android:id/button1") else listOf("android:id/button1", "android:id/button2")
+        val ids = if (hasInput) listOf("android:id/button2") else listOf("android:id/button1", "android:id/button2")
         for (id in ids) {
             root.findAccessibilityNodeInfosByViewId(id).firstOrNull { it.isEnabled }?.let {
                 if (it.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
             }
         }
-        val byText = findNode(root) { node -> node.isClickable && node.text?.toString()?.trim()?.let { CLOSE.matches(it) } == true }
+        val byText = findNode(root) { node -> node.isClickable && node.text?.toString()?.trim()?.let { (if (hasInput) CANCEL else CLOSE).matches(it) } == true }
         if (byText?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return true
         // Still a telephony window on top: Back closes it.
         return performGlobalAction(GLOBAL_ACTION_BACK)
@@ -162,8 +178,10 @@ class UssdAccessibilityService : AccessibilityService() {
 
         private const val SETTLE_MS = 400L
         private val BUTTON_IDS = setOf("android:id/button1", "android:id/button2", "android:id/button3")
+        private const val MESSAGE_ID = "android:id/message"
         private val RUNNING = Regex("(?i)ussd|running|please wait|loading|sending|চলছে|অপেক্ষা")
         private val SEND = Regex("(?i)send|reply|ok|submit|yes|next|পাঠান|পাঠাও|ঠিক আছে|জমা দিন")
+        private val CANCEL = Regex("(?i)cancel|dismiss|close|বাতিল")
         private val CLOSE = Regex("(?i)cancel|ok|dismiss|close|বাতিল|ঠিক আছে")
 
         /** Phone / dialer / telecom packages of stock Android and the big brands. */

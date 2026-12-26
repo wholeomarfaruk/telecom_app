@@ -73,6 +73,7 @@ class AgentService : LifecycleService() {
             scope = lifecycleScope,
             api = app.api,
             sendStatus = { status -> sendEvent("app-job-status", status) { app.api.jobStatus(status) } },
+            askStaff = { question -> sendEvent("app-need-input", question) { app.api.jobInput(question) } },
             alert = { Notifications.alert(this, it) },
         ).also { it.start() }
 
@@ -82,6 +83,14 @@ class AgentService : LifecycleService() {
                 SmsOutbox.flush(this@AgentService)
                 ProofOutbox.flush(this@AgentService)   // shared receipts that waited for the server
                 delay(60_000)
+            }
+        }
+        // SMS that couldn't go: again every 15 s, not only with the heartbeat.
+        lifecycleScope.launch {
+            SmsOutbox.refresh(this@AgentService)
+            while (isActive) {
+                delay(15_000)
+                if (SmsOutbox.waiting.value > 0) SmsOutbox.flush(this@AgentService)
             }
         }
         connect()
@@ -294,6 +303,12 @@ class AgentService : LifecycleService() {
             "job.status" -> data.str("job_msg_id")?.let { job ->
                 val state = jobs.statusOf(job)
                 sendEvent("app-job-status", state) { app.api.jobStatus(state) }
+            }
+
+            // Staff chose an option of the list the USSD waits at.
+            "job.input" -> {
+                val taken = jobs.answer(data.str("job_msg_id").orEmpty(), data.str("input_id").orEmpty(), data.str("value"))
+                AgentState.log(if (taken) "Staff answered the list" else "Staff's answer came, but nothing waits for it")
             }
 
             "sms.send" -> if (jobs.firstTime(msgId)) sendSms(msgId, data)

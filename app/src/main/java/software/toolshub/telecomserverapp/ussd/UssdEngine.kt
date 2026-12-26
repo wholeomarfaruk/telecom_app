@@ -1,14 +1,22 @@
 package software.toolshub.telecomserverapp.ussd
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.PowerManager
+import android.os.SystemClock
+import android.telecom.TelecomManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.UUID
 
 /**
  * Runs one USSD job: dial → for each screen check the issue rules, then the step's
@@ -18,11 +26,40 @@ import kotlinx.coroutines.withTimeoutOrNull
  * wallet, so any problem is "failed" and staff may simply send again. After it, an
  * unclear end is "waiting": the server waits for the wallet's SMS or staff check.
  *
+ * A USSD that goes silent is given up after the job's step / final wait and cancelled,
+ * so the line goes on. Before the PIN the job runs once more later; after the PIN never
+ * (the money may have gone). A late answer is kept away from the next job ([clearLine]).
+ *
+ * An "ask_user" rule holds the USSD open and asks staff through [ask]; their choice
+ * comes back through [answer].
+ *
+ * An "offers" step is an operator's offer list over one or more pages: an offer check
+ * reads them all and stops there; a recharge with a picked offer turns the pages until
+ * it finds that offer's text, and types its number.
+ *
  * Never logs a typed value: the PIN goes only into the dialog.
  */
-class UssdEngine(private val context: Context, private val log: (String) -> Unit) {
+class UssdEngine(
+    private val context: Context,
+    private val ask: (JsonObject) -> Unit = {},
+    private val log: (String) -> Unit,
+) {
 
     private class Outcome(val result: UssdResult) : Exception()
+
+    /** Staff's answer; [value] null = choose nothing. */
+    private class Answer(val value: String?)
+
+    private class Question(val jobMsgId: String, val inputId: String, val answer: CompletableDeferred<Answer>)
+
+    @Volatile
+    private var question: Question? = null
+
+    /** "job.input" from the server. False when nothing waits for it (late, or a re-send). */
+    fun answer(jobMsgId: String, inputId: String, value: String?): Boolean {
+        val open = question?.takeIf { it.jobMsgId == jobMsgId && it.inputId == inputId } ?: return false
+        return open.answer.complete(Answer(value?.trim()?.takeIf { it.isNotEmpty() }))
+    }
 
     suspend fun run(job: UssdJob): UssdResult {
         val service = UssdAccessibilityService.current
@@ -40,11 +77,25 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         // The step after which the wallet may have acted: the one marked final, else the last.
         val finalIndex = steps.indexOfLast { it.final }.takeIf { it >= 0 } ?: steps.lastIndex
 
-        val session = Session(service, job, steps, finalIndex)
         val wake = wakeScreen()
+        // Nothing of another session may be on the screen: it would be read as this job's answer.
+        val blocked = when {
+            !waitForCallEnd() -> "The phone is in a call"
+            !clearLine(service, quietMs = 0, maxMs = CLEAR_MAX_MS) -> "Another USSD window is open and can't be closed"
+            else -> null
+        }
+        if (blocked != null) {
+            runCatching { wake?.release() }
+            return if (job.attempts < MAX_RETRIES) UssdResult.retryLater(null, blocked, 30) else failed(null, "Not dialed: $blocked")
+        }
+
+        val session = Session(service, job, steps, finalIndex)
+        val late = mutableListOf<UssdScreen>()
         service.listening = true
-        val result = try {
-            withTimeout(job.timeoutSeconds * 1000L) { session.run() }
+        val answer = try {
+            // Time spent asking staff doesn't count (Session.deadline), so leave room for it here.
+            val asking = if (job.askSeconds > 0) MAX_ASKS * (job.askSeconds + ANSWER_GRACE_S) else 0
+            withTimeout((job.timeoutSeconds + asking) * 1000L) { session.run() }
         } catch (e: Outcome) {
             e.result
         } catch (e: TimeoutCancellationException) {
@@ -58,15 +109,58 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         } finally {
             service.listening = false
             withContext(NonCancellable) {
-                // Leave no USSD session open on the phone.
-                delay(300)
-                if (service.readScreen() != null) service.closeDialog()
+                // Leave no USSD session open on the phone. After a silent one wait longer:
+                // its answer may still come, and must not land in the next job.
+                runCatching {
+                    delay(300)
+                    val quiet = if (session.silent) LATE_QUIET_MS else 500L
+                    if (!clearLine(service, quiet, CLEAR_MAX_MS, late, session.last?.text)) log("The USSD window can't be closed")
+                }
             }
             runCatching { wake?.release() }
         }
+        val result = if (job.offers?.collect == true) session.collected(answer) else session.withLate(answer, late)
         // Every screen of the session goes to the server's timeline (the PIN never does).
         return if (session.trail.isEmpty()) result else result.copy(screens = session.trail.toList())
     }
+
+    /**
+     * Close every USSD dialog and see none for [quietMs]. What they said goes to [seen].
+     * [lastText]: the session's own last screen, for phones whose dialogs have other parts.
+     * False when one is still up after [maxMs].
+     */
+    private suspend fun clearLine(service: UssdAccessibilityService, quietMs: Long, maxMs: Long, seen: MutableList<UssdScreen>? = null, lastText: String? = null): Boolean {
+        val end = SystemClock.elapsedRealtime() + maxMs
+        var quietSince = SystemClock.elapsedRealtime()
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            if (service.dialogUp() || (lastText != null && service.readScreen()?.text == lastText)) {
+                service.readScreen()?.let { screen -> if (seen != null && seen.none { it.text == screen.text }) seen.add(screen) }
+                if (now >= end) return false
+                service.closeDialog()
+                delay(600)
+                quietSince = SystemClock.elapsedRealtime()
+            } else {
+                if (now - quietSince >= quietMs || now >= end) return true
+                delay(250)
+            }
+        }
+    }
+
+    /** A call and a USSD don't go together. True when there is none (any more). */
+    private suspend fun waitForCallEnd(): Boolean {
+        repeat(CALL_WAIT_S) {
+            if (!inCall()) return true
+            if (it == 0) log("In a call: waiting for it to end")
+            delay(1_000)
+        }
+        return !inCall()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun inCall(): Boolean = runCatching {
+        context.getSystemService(TelecomManager::class.java)?.isInManagedCall == true
+    }.getOrDefault(false)
 
     private inner class Session(
         val service: UssdAccessibilityService,
@@ -75,6 +169,26 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
         val finalIndex: Int,
     ) {
         var finalSent = false
+
+        /** The job's own time limit; asking staff moves it. */
+        private var deadline = SystemClock.elapsedRealtime() + job.timeoutSeconds * 1000L
+        private var asks = 0
+
+        /** It stopped answering: cancelled by us, its answer may still come. */
+        var silent = false
+            private set
+        private var askReplyUsed = false
+        private var pagesTurned = 0
+
+        /** The pages of the offer list seen so far. */
+        private val pages = mutableListOf<String>()
+        private var pageKeyShown = false
+
+        /**
+         * An offer was typed and its answer isn't known: the operator may have sold it at once.
+         * Counted like the PIN until the screen the step expects comes.
+         */
+        private var offerTyped = false
         var last: UssdScreen? = null
 
         /**
@@ -98,7 +212,40 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             if (finalSent) UssdResult(UssdResult.WAITING, screen?.text, "$why — after the PIN: check the wallet SMS")
             else failed(screen?.text, "$why — before the PIN, nothing was sent")
 
+        /**
+         * The USSD went silent. Before the PIN nothing was sent: once more, at the end of
+         * the line (the other jobs run meanwhile). After it: never again by itself.
+         */
+        private fun stuck(seconds: Long): UssdResult {
+            silent = true
+            val why = "The USSD stopped answering ($seconds s)"
+            return if (!finalSent && job.attempts < MAX_RETRIES) UssdResult.retryLater(last?.text, why, 5) else unsure(why)
+        }
+
+        /** What still came while we were closing a silent session: after the PIN it may be the real answer. */
+        fun withLate(answer: UssdResult, late: List<UssdScreen>): UssdResult {
+            if (!silent) return answer
+            val new = late.filter { it.text != last?.text }
+            new.forEach { note("(late) ${it.text}") }
+            if (!finalSent || answer.status != UssdResult.WAITING) return answer
+            // Only a clear success. Never "failed": our own cancel brings screens like
+            // "Connection problem or invalid MMI code", and the money may have gone.
+            val said = new.lastOrNull { SUCCESS_WORDS.containsMatchIn(it.text) && !FAIL_WORDS.containsMatchIn(it.text) } ?: return answer
+            return result(said)
+        }
+
         private fun stop(result: UssdResult): Nothing = throw Outcome(result)
+
+        /** An offer check ends well when any page was read, however the USSD ended. */
+        fun collected(answer: UssdResult): UssdResult = when {
+            pages.isEmpty() && answer.status == UssdResult.RETRY_LATER -> answer
+            pages.isEmpty() -> UssdResult(UssdResult.FAILED, answer.response, answer.reason)
+            else -> UssdResult(
+                UssdResult.SUCCESSFUL, null,
+                if (answer.status == UssdResult.SUCCESSFUL) answer.reason else answer.reason ?: "The USSD ended early",
+                pages = pages.toList(),
+            )
+        }
 
         suspend fun run(): UssdResult {
             dial()
@@ -116,7 +263,9 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                 note(screen.text)
 
                 // 1. Issue rules first, on every screen. A reply keeps the same step.
-                val rule = job.rules.firstOrNull { it.match.containsMatchIn(screen.text) }
+                // At the offer list its own step chooses, not an "ask_user" rule.
+                val atOffers = i < steps.size && steps[i].action == "offers"
+                val rule = job.rules.firstOrNull { !(atOffers && it.action == "ask_user") && it.match.containsMatchIn(screen.text) }
                 if (rule != null) {
                     var handled = true
                     when (rule.action) {
@@ -138,11 +287,10 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                                 unsure(firstLine(screen.text), screen)
                             },
                         )
-                        "ask_user" -> stop(unsure("Needs staff input: ${firstLine(screen.text)}", screen))
+                        "ask_user" -> send(staffOption(screen), screen, secret = false)
                         "reply" -> {
                             val secret = rule.value.orEmpty().contains("PIN", true)
-                            send(renderValue(rule.value.orEmpty(), job.pin), screen, secret)
-                            if (secret) finalSent = true
+                            send(renderValue(rule.value.orEmpty(), job.pin), screen, secret, final = secret)
                         }
                         "reply_option" -> {
                             val option = optionNumber(screen.text, rule.value.orEmpty())
@@ -169,6 +317,11 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
                 // 3. Is this the screen the last step expected?
                 expected?.let { want ->
                     if (!want.containsMatchIn(screen.text)) stop(unsure("Unexpected USSD screen: ${firstLine(screen.text)}", screen))
+                    if (offerTyped && screen.hasInput && !SUCCESS_WORDS.containsMatchIn(screen.text)) {
+                        // It asks on (the PIN): the offer alone bought nothing.
+                        offerTyped = false
+                        finalSent = false
+                    }
                 }
 
                 // 4. All steps sent: this screen is the result.
@@ -176,11 +329,21 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
 
                 // 5. The next step, typed into this screen.
                 val step = steps[i]
+                if (step.action == "offers") {
+                    if (offerList(step, screen, last = i >= finalIndex)) {
+                        expected = step.expect
+                        i++
+                    } else {
+                        expected = null   // the next page
+                    }
+                    continue
+                }
                 if (step.action != "reply") stop(unsure("Step ${i + 1} (${step.action}) can't run inside a USSD session", screen))
                 if (!screen.hasInput) stop(unsure("The USSD menu ended early: ${firstLine(screen.text)}", screen))
 
-                send(renderValue(step.value.orEmpty(), job.pin), screen, secret = step.value.orEmpty().contains("PIN", true))
-                if (i >= finalIndex) finalSent = true
+                val secret = step.value.orEmpty().contains("PIN", true)
+                // The step marked final, and always the PIN: after it nothing runs again by itself.
+                send(renderValue(step.value.orEmpty(), job.pin), screen, secret, final = secret || i >= finalIndex)
                 expected = step.expect
                 i++
             }
@@ -197,13 +360,127 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             note("Dial $shown")
             SimDialer.dial(context, renderValue(code, job.pin), job.slot)
             expected = steps[0].expect
-            if (finalIndex == 0) finalSent = true   // a one-shot code ("*247*…#") acts on dial
+            // A one-shot code ("*247*…#"), or one that carries the PIN, acts on dial.
+            if (finalIndex == 0 || PIN_SLOT.containsMatchIn(code)) finalSent = true
         }
 
+        /**
+         * One page of an offer list. True when an offer was typed (the step is done),
+         * false when the next page was asked for. An offer check ends here.
+         */
+        private suspend fun offerList(step: UssdStep, screen: UssdScreen, last: Boolean): Boolean {
+            val found = UssdOffers.offers(screen.text)
+            val shown = UssdOffers.nextKey(screen.text)
+            if (shown != null) pageKeyShown = true
+            // The key from the script when the screens never say one; a page without it, after pages with it, is the last.
+            val key = shown ?: step.value?.trim()?.takeIf { it.isNotEmpty() && !pageKeyShown }
+
+            val want = job.offers
+            if (want == null) {
+                val option = staffOption(screen)
+                val turn = option == key
+                typeOffer(option, screen, step, last, turn)
+                return !turn
+            }
+
+            val again = screen.text in pages
+            if (!want.collect) {
+                UssdOffers.find(screen.text, want.text, want.value)?.let { number ->
+                    if (!screen.hasInput) stop(unsure("The offer list can't be answered", screen))
+                    log("The offer is number $number")
+                    typeOffer(number, screen, step, last, turn = false)
+                    return true
+                }
+            }
+            if (found.isNotEmpty() && !again) pages.add(screen.text)
+
+            val end = found.isEmpty() || again || key == null || !screen.hasInput
+            if (end || pages.size >= want.maxPages) {
+                stop(
+                    when {
+                        !want.collect -> unsure("The offer is not in the operator's list now", screen)
+                        pages.isEmpty() -> UssdResult(UssdResult.FAILED, screen.text, "No offer list came")
+                        else -> UssdResult(UssdResult.SUCCESSFUL, null, if (end) null else "only the first ${pages.size} pages were read")
+                    },
+                )
+            }
+            typeOffer(key.orEmpty(), screen, step, last, turn = true)
+            return false
+        }
+
+        private suspend fun typeOffer(value: String, screen: UssdScreen, step: UssdStep, last: Boolean, turn: Boolean) {
+            val before = finalSent
+            send(value, screen, secret = false, final = !turn)
+            if (!turn) offerTyped = !before && !last && step.expect != null
+        }
+
+        /**
+         * The option for a list that needs a person: the one staff chose at Send again, else
+         * ask the server and hold the USSD open until they answer, the time is up, or the
+         * operator closes it.
+         */
+        private suspend fun staffOption(screen: UssdScreen): String {
+            if (job.askSeconds <= 0 || !screen.hasInput) stop(noOption("Needs staff input: ${firstLine(screen.text)}", screen))
+
+            val chosen = job.askReply
+            if (chosen != null && !askReplyUsed) {
+                val option = if (chosen.label == null) chosen.value else sameOption(screen.text, chosen.label, chosen.value)
+                val next = UssdOffers.nextKey(screen.text)
+                if (option == null && next != null && pagesTurned < MAX_PAGES) {
+                    pagesTurned++   // it may be on the next page
+                    return next
+                }
+                askReplyUsed = true
+                if (option != null) {
+                    note("Option chosen before by staff")
+                    return option
+                }
+                log("The chosen option is not in this list: asking staff")
+            }
+
+            if (++asks > MAX_ASKS) stop(noOption("Needs staff input: ${firstLine(screen.text)}", screen))
+            val open = Question(job.msgId, UUID.randomUUID().toString(), CompletableDeferred())
+            question = open
+            val message = buildJsonObject {
+                put("msg_id", job.msgId)
+                put("input_id", open.inputId)
+                put("screen", screen.text.take(2000))
+                put("seconds", job.askSeconds)
+            }
+            log("Asking staff which option (${job.askSeconds} s)")
+            val started = SystemClock.elapsedRealtime()
+            var nextAsk = 0L
+            var gone = 0
+            try {
+                while (true) {
+                    val spent = SystemClock.elapsedRealtime() - started
+                    if (spent >= (job.askSeconds + ANSWER_GRACE_S) * 1000L) stop(noOption("No answer from staff in time", screen))
+                    if (spent >= nextAsk) {
+                        ask(message)   // again with the same input_id: the first may have been lost
+                        nextAsk = spent + ASK_AGAIN_MS
+                    }
+                    val answer = withTimeoutOrNull(1_000) { open.answer.await() }
+                    if (answer != null) {
+                        return answer.value ?: stop(noOption("Staff chose nothing", screen))
+                    }
+                    // The operator ends an idle session by itself. A few looks: a redraw can hide it for a moment.
+                    gone = if (service.readScreen()?.text == screen.text) 0 else gone + 1
+                    if (gone >= 3) stop(noOption("The list closed before staff answered", screen))
+                }
+            } finally {
+                question = null
+                deadline += SystemClock.elapsedRealtime() - started
+            }
+        }
+
+        private fun noOption(why: String, screen: UssdScreen): UssdResult = unsure(why, screen).copy(asked = true)
+
         /** Type and press Send. Typed values are never logged (PIN). */
-        private suspend fun send(value: String, screen: UssdScreen, secret: Boolean) {
+        private suspend fun send(value: String, screen: UssdScreen, secret: Boolean, final: Boolean = false) {
             if (!service.type(value)) stop(unsure("Couldn't type into the USSD dialog", screen))
             delay(250)
+            // Before the press: if the phone says "not pressed" but it was, the money may have gone.
+            if (final) finalSent = true
             if (!service.pressSend()) stop(unsure("Couldn't press Send on the USSD dialog", screen))
             log(if (secret) "→ (PIN sent)" else "→ sent ${value.length} characters")
             note(if (secret) "→ (PIN)" else "→ $value")
@@ -211,10 +488,16 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
 
         /** The next dialog that is new: another window, or new text in the same one. */
         private suspend fun nextScreen(): UssdScreen {
+            val started = SystemClock.elapsedRealtime()
+            val limit = minOf((if (finalSent) job.finalWaitSeconds else job.stepWaitSeconds) * 1000L, deadline - started)
             while (true) {
-                val screen = withTimeoutOrNull(SCREEN_WAIT_MS) { service.screens.receive() }
-                    ?: service.readScreen()?.takeIf { it.isNew() }
-                    ?: stop(unsure("No USSD answer"))
+                // Counted from the last answer: the same screen drawn again doesn't start it over.
+                val left = started + limit - SystemClock.elapsedRealtime()
+                val screen = (if (left > 0) withTimeoutOrNull(left) { service.screens.receive() } else null)
+                    ?: service.readScreen()?.takeIf { it.isNew() && (it.isDialog || !inCall()) }
+                    ?: stop(stuck((SystemClock.elapsedRealtime() - started) / 1000))
+                // A call coming in shows over it: not an answer.
+                if (!screen.isDialog && inCall()) continue
                 if (screen.isNew()) {
                     last = screen
                     return screen
@@ -252,8 +535,14 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
     }.getOrNull()
 
     companion object {
-        private const val SCREEN_WAIT_MS = 45_000L
+        private const val CLEAR_MAX_MS = 12_000L
+        private const val LATE_QUIET_MS = 4_000L   // no window for this long after a silent session
+        private const val CALL_WAIT_S = 60
         private const val MAX_SCREENS = 25
+        private const val MAX_ASKS = 6             // lists (or pages of one) staff are asked about in one job
+        private const val MAX_PAGES = 12
+        private const val ANSWER_GRACE_S = 5       // an answer given in the last second is still on its way
+        private const val ASK_AGAIN_MS = 10_000L
         const val MAX_TRAIL = 30     // screens + replies kept for the server's timeline
         const val MAX_RETRIES = 1   // "retry" rule: a job goes back in the line once; then failed, staff check and Send again. Never after the PIN
 
@@ -271,6 +560,15 @@ class UssdEngine(private val context: Context, private val log: (String) -> Unit
             pattern.find(text)?.groupValues?.get(1)?.replace(",", "")?.toDoubleOrNull()
 
         fun firstLine(text: String): String = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty().take(200)
+
+        /** The number of the line with exactly this text ([before] = its number last time, preferred). */
+        fun sameOption(screen: String, label: String, before: String): String? {
+            fun plain(text: String) = text.trim().replace(Regex("\\s+"), " ").lowercase()
+            val same = Regex("""(?m)^[ \t]*(\d{1,2})[ \t]*[.):-][ \t]*(\S.*)$""").findAll(screen)
+                .filter { plain(it.groupValues[2]) == plain(label) }
+                .map { it.groupValues[1] }.toList()
+            return if (before in same) before else same.firstOrNull()
+        }
 
         /** "3. Send Money" → "3" for the label "send money" (text or regex). */
         fun optionNumber(screen: String, label: String): String? {

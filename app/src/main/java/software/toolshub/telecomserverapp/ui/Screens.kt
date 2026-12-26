@@ -62,6 +62,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import software.toolshub.telecomserverapp.BuildConfig
 import software.toolshub.telecomserverapp.agent.AgentState
+import software.toolshub.telecomserverapp.sms.SmsOutbox
 import software.toolshub.telecomserverapp.agent.SocketStatus
 import software.toolshub.telecomserverapp.data.DeviceInfo
 import software.toolshub.telecomserverapp.setup.Key
@@ -269,6 +270,9 @@ private fun HomeScreen(vm: MainViewModel) {
     val log by AgentState.log.collectAsState()
     val job by AgentState.job.collectAsState()
     val queued by AgentState.queued.collectAsState()
+    val smsWaiting by SmsOutbox.waiting.collectAsState()
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { SmsOutbox.refresh(context) }
     val phone = vm.phone
 
     Page {
@@ -294,7 +298,11 @@ private fun HomeScreen(vm: MainViewModel) {
                     fontWeight = if (job != null) FontWeight.Medium else FontWeight.Normal,
                     color = if (job != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
                 )
-                if (queued > 0) Text("$queued waiting in the line", fontSize = 13.sp)
+                Text(if (queued > 0) "$queued waiting in the line" else "No job waiting", fontSize = 13.sp, color = MaterialTheme.colorScheme.secondary)
+                StatusLine(
+                    if (smsWaiting > 0) Warn else Ok,
+                    if (smsWaiting > 0) "$smsWaiting SMS waiting to go to the server" else "SMS: all sent to the server",
+                )
                 HorizontalDivider()
                 SwitchRow(
                     "Pause jobs",

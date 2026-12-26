@@ -39,8 +39,24 @@ API it talks to: the server's `docs/android-phone-api.md`.
    **No restrictions** for the app, or the system may stop it.
 6. **Test USSD** with a balance code to see the phone's menus are read.
 
-Not yet: `job.input` / `ask_user` (asking staff in the middle of a USSD), PIN encryption with a
-phone key.
+A USSD list that needs a person (`ask_user` rule, e.g. offers for this amount): the phone holds the
+USSD open, staff get a popup on the admin panel, and their option is typed. Not answered in time:
+the request goes to Check, where Send again can carry the option.
+
+**Offers** (POS → Offers, e.g. GP Power Load): the phone dials the operator's code, turns every page of
+the offer list ("* Next", "Next Page #" …) and sends them all; nothing is bought. When staff pick one,
+the recharge job dials the same code, finds the offer by its text on whatever page it is now, types its
+number, then the PIN. Not in the list any more: it stops before the PIN.
+
+**A USSD that stops answering** is cancelled after the seconds the server gives (25 before the PIN,
+45 after it) and the next job runs. Before the PIN the job runs once more later; after the PIN never
+by itself (the server waits for the wallet SMS, then staff check). Right before every dial the phone
+asks the server (`job-start`): a job that was sent again, cancelled or paid meanwhile is not dialed.
+
+**SMS** are saved on the phone first and sent apart from the USSD line; the home screen shows how
+many still wait to go to the server.
+
+Not yet: PIN encryption with a phone key.
 
 ## Build and run
 
@@ -96,6 +112,7 @@ ussd/UssdEngine.kt       runs one script: steps, rules, money-safe verdicts
 ussd/UssdAccessibilityService.kt  reads / answers USSD dialogs (only during a job)
 ussd/SimDialer.kt        dial from the chosen SIM
 ussd/UssdModels.kt       job, steps, rules, result
+ussd/UssdOffers.kt       reads an offer list and its "next page" key (same rules as the server's UssdMenu)
 sms/SmsReceiver.kt       received SMS → outbox → server
 sms/SmsOutbox.kt         buffered SMS (file), POST /phone/sms
 sms/SmsSender.kt         sms.send from a SIM

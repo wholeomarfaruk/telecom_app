@@ -1,6 +1,8 @@
 package software.toolshub.telecomserverapp.net
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -9,12 +11,15 @@ import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import software.toolshub.telecomserverapp.BuildConfig
 import software.toolshub.telecomserverapp.data.DeviceInfo
 import software.toolshub.telecomserverapp.data.Store
@@ -22,7 +27,10 @@ import software.toolshub.telecomserverapp.sim.SimSlot
 import software.toolshub.telecomserverapp.util.parseObject
 import software.toolshub.telecomserverapp.util.str
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** What a call returned: 2xx (Ok, with its HTTP status), or the server's error code + message. */
 sealed interface ApiResult {
@@ -112,6 +120,15 @@ class Api(private val store: Store) {
     /** "app-job-status" over HTTP. */
     suspend fun jobStatus(state: JsonObject): ApiResult = call("POST", "/phone/job-status", state)
 
+    /** Before every dial: {"go": true} or {"go": false, "reason": …}. */
+    suspend fun jobStart(msgId: String, attempt: Int): ApiResult = call("POST", "/phone/job-start", buildJsonObject {
+        put("msg_id", msgId)
+        put("attempt", attempt)
+    })
+
+    /** "app-need-input" over HTTP. */
+    suspend fun jobInput(question: JsonObject): ApiResult = call("POST", "/phone/job-input", question)
+
     /**
      * A wallet app receipt shared to the app (multipart): the picture + id, package,
      * text (shared with it), ocr (read on the phone), shared_at.
@@ -137,6 +154,8 @@ class Api(private val store: Store) {
                 .post(body)
                 .build()
             execute(request)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IllegalArgumentException) {
             ApiResult.Fail(0, "bad_url", "Not a valid server address: $url")
         } catch (e: Exception) {
@@ -176,6 +195,8 @@ class Api(private val store: Store) {
                 .build()
 
             execute(request)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IllegalArgumentException) {
             ApiResult.Fail(0, "bad_url", "Not a valid server address: $url")
         } catch (e: Exception) {
@@ -183,8 +204,24 @@ class Api(private val store: Store) {
         }
     }
 
-    private fun execute(request: Request): ApiResult =
-        http.newCall(request).execute().use { response ->
+    /** Cancelling the coroutine (withTimeout) really stops the call. */
+    private suspend fun execute(request: Request): ApiResult = suspendCancellableCoroutine { cont ->
+        val call = http.newCall(request)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = runCatching { parse(response) }
+                if (cont.isActive) result.fold({ cont.resume(it) }, { cont.resumeWithException(it) })
+            }
+        })
+    }
+
+    private fun parse(answer: Response): ApiResult =
+        answer.use { response ->
             val json = parseObject(response.body?.string()) ?: JsonObject(emptyMap())
             if (response.isSuccessful) {
                 ApiResult.Ok(response.code, json)

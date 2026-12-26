@@ -14,8 +14,8 @@ android {
         applicationId = "software.toolshub.telecomserverapp"
         minSdk = 26          // Android 8: USSD API, foreground service rules
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.3.0"
     }
 
     buildTypes {
